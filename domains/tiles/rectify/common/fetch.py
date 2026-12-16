@@ -4,6 +4,8 @@ from typing import Optional
 import httpx
 from httpx import AsyncClient
 
+from config import get_int
+
 from ...infra.http_headers import BROWSER_USER_AGENT, build_browser_headers_no_br, referer_headers_for
 
 logger = logging.getLogger(__name__)
@@ -18,13 +20,20 @@ def get_async_client() -> AsyncClient:
     """Get or create a module-level async HTTP client."""
     global _async_client
     if _async_client is None:
-        # 超时配置：
-        # - connect=8s: 连接建立超时（网络问题时快速失败）
-        # - read=12s: 读取超时（瓦片通常 <5s 返回）
-        # - write=10s: 写入超时
-        # - pool=5s: 连接池等待超时
+        # 2026-12-16：改为读全局配置，与 build_http_client / systemd 保持一致。
+        # 之前硬编码 connect=8/read=12，而现网实际是 connect=2/read=8；
+        # 虽然纠偏路径总是传入共享 client 用不到这里，但作为 fallback
+        # 若与全局预算不一致，未来被误用时同样会叠加击穿 nginx 30s。
+        # 单次超时必须远小于 RECTIFY_TOTAL_TIMEOUT_SECONDS 硬上界。
+        _read_timeout = max(1, get_int("PROXY_HTTP_TIMEOUT_SECONDS", 8))
+        _connect_timeout = max(1, get_int("PROXY_HTTP_CONNECT_TIMEOUT_SECONDS", 2))
         _async_client = AsyncClient(
-            timeout=httpx.Timeout(connect=8.0, read=12.0, write=10.0, pool=5.0),
+            timeout=httpx.Timeout(
+                connect=float(_connect_timeout),
+                read=float(_read_timeout),
+                write=float(_read_timeout),
+                pool=float(_connect_timeout),
+            ),
             limits=httpx.Limits(max_connections=80, max_keepalive_connections=15),
             headers={"User-Agent": BROWSER_USER_AGENT},
         )

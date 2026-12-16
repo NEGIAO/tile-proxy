@@ -150,6 +150,11 @@ _item("GCJRE_CACHE_CLEANUP_INTERVAL_S", "清理间隔", "缓存", "int", "3600",
       help="磁盘缓存清理任务的运行间隔。")
 
 # ---- 纠偏 ----
+_item("RECTIFY_TOTAL_TIMEOUT_SECONDS", "纠偏总超时", "纠偏", "int", "20", hot=True,
+      unit="秒", minimum=5, maximum=60,
+      help="单次纠偏请求的总耗时硬上界。必须小于 nginx proxy_read_timeout"
+           "（默认 30s），超时返回 504 不缓存、客户端重试，防止重试叠加占满"
+           "并发闸门引发请求堆积和 Cloudflare 504。")
 _item("GCJRE_MAX_SOURCE_ZOOM", "最大源层级", "纠偏", "int", "18", hot=True,
       unit="级", minimum=0, maximum=22,
       help="超过该层级直接返回「级别过大」提示图，不打上游。0 = 不检查。"
@@ -157,9 +162,12 @@ _item("GCJRE_MAX_SOURCE_ZOOM", "最大源层级", "纠偏", "int", "18", hot=Tru
 _item("GCJRE_MAX_TRANSPARENT_PERCENT", "透明率上限", "纠偏", "int", "10",
       unit="%", minimum=0, maximum=100,
       help="纠偏输出透明像素超过该比例即判废并重取。")
-_item("GCJRE_FETCH_ATTEMPTS", "取片重试次数", "纠偏", "int", "3",
+_item("GCJRE_FETCH_ATTEMPTS", "取片重试次数", "纠偏", "int", "2",
       unit="次", minimum=1, maximum=10,
-      help="单张源片取失败（含空白片）后的重试次数，重试会绕过缓存。")
+      help="单张源片取失败（含空白片）后的重试次数，重试会绕过缓存。"
+           "2026-12-16 从 3 降到 2：层数 × 内层重试 × 单次超时会叠加，"
+           "3 次时单片最坏超 100s，击穿 nginx 30s 造成 504 堆积。"
+           "另有 RECTIFY_TOTAL_TIMEOUT_SECONDS 作总耗时硬上界兜底。")
 _item("GCJRE_MAX_CONCURRENCY", "回源并发上限", "纠偏", "int", "16",
       unit="路", minimum=1, maximum=256,
       help="整个进程同时向上游发起的请求数上限（进程级信号量）。")

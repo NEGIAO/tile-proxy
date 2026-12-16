@@ -65,7 +65,11 @@ _MAX_TILES_PER_REQUEST = get_int("GCJRE_MAX_TILES_PER_REQUEST", 64)
 #   2) 空白缓存视为"软命中"，超过 _BLANK_RETRY_SECONDS 就重新向上游要一次；
 #   3) 空白输出不落盘、不打长 TTL，下次请求立即重算。
 _BLANK_RETRY_SECONDS = get_int("GCJRE_BLANK_RETRY_SECONDS", 600)
-_FETCH_ATTEMPTS = max(1, get_int("GCJRE_FETCH_ATTEMPTS", 3))
+# 2026-12-16：默认 3→2。该值会 × fetch.py 内层重试 × 单次 read 超时叠加，
+# 3 次时单片最坏超 100s → nginx 30s 先 504 → 请求堆积触发 CF 504。
+# config.py 默认值与管理页覆盖值均同步为 2；另有
+# RECTIFY_TOTAL_TIMEOUT_SECONDS 作总耗时硬上界。
+_FETCH_ATTEMPTS = max(1, get_int("GCJRE_FETCH_ATTEMPTS", 2))
 # 输出可信度阈值：透明像素占比超过这个百分比就判定"缺片"，触发强制重取。
 # 正常纠偏输出是全不透明的（alpha 恒 255）；出现大块透明说明源网格有瓦片没取到。
 _MAX_TRANSPARENT_PERCENT = max(1, min(get_int("GCJRE_MAX_TRANSPARENT_PERCENT", 10), 100))

@@ -10,6 +10,7 @@
 挂载，否则纠偏路径会被通配路由吞掉。顺序由 `domains/tiles/__init__.py` 保证。
 """
 
+import asyncio
 import logging
 from typing import Awaitable, Callable, Optional, Tuple
 
@@ -18,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from PIL import Image
 
-from config import max_source_zoom
+from config import get_int, max_source_zoom
 from domains.tiles.notices import notice_response
 from domains.tiles.proxy_shared import (
     _build_proxy_target_url,
@@ -47,6 +48,13 @@ router = APIRouter()
 # 每次请求实时读（管理页可改，改完立刻生效），env GCJRE_MAX_SOURCE_ZOOM 作兜底。
 def _max_source_zoom() -> int:
     return max_source_zoom()
+
+# 纠偏请求总耗时硬上界（2026-12-16）。此前没有总预算：内层 fetch 重试 ×
+# 外层 grid 重试叠加后单片可达分钟级，突发时占满 8 槽位闸门 → nginx 30s
+# 先返回 504 → 请求堆积 → Cloudflare 100s 超时页（Gateway time-out）。
+# 修复：给单次纠偏构建设一个总超时（默认 20s），确保应用一定在 nginx
+# （默认 30s）之前返回 504（不缓存、客户端会重试），从根本上杜绝请求堆积
+# 雪崩。超时值在每次请求时用 get_int 读取，管理页 hot 覆盖可即时调整。
 
 # 构建函数签名：(xyz, template, cache_dir, client) -> 瓦片字节
 TileBuilder = Callable[[object, TileUrlTemplate, object, Optional[httpx.AsyncClient]], Awaitable[bytes]]
@@ -177,14 +185,21 @@ async def _serve_tile(
 
     cache_dir = _resolve_gcj_cache_dir(request)
     client, should_close = _resolve_gcj_http_client(request)
+    # 总耗时硬上界：内层 fetch 重试 × 外层 grid 重试的叠加可能达分钟级，
+    # Must 在 nginx proxy_read_timeout（30s）之前收口，否则请求堆积触发 CF 504。
+    total_timeout = max(1, get_int("RECTIFY_TOTAL_TIMEOUT_SECONDS", 20))
     try:
-        result = await builder(xyz, template, cache_dir, client)
+        result = await asyncio.wait_for(
+            builder(xyz, template, cache_dir, client), timeout=total_timeout
+        )
         # 构建函数可以只返回 bytes，也可以返回 (bytes, ok) 把第一/二层的结论带出来
         if isinstance(result, tuple):
             tile_bytes, quality_ok = result
         else:
             tile_bytes, quality_ok = result, None
-    except httpx.TimeoutException as exc:
+    except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+        # wait_for 超时（asyncio.TimeoutError）与上游读超时（httpx.TimeoutException）
+        # 统一映射 504：不缓存，浏览器下次重试自然重来，绝不返回坏片/空白片。
         raise HTTPException(status_code=504, detail="纠偏请求超时") from exc
     except ValueError as exc:
         # 资源护栏拒绝（瓦片字节/网格数超上限，P1-4 S2）属请求问题 → 400 而非 502
