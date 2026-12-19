@@ -29,9 +29,10 @@ from domains.tiles.rectify.common.grid import (
     _fetch_tile_grid,
     _merge_tiles,
     _tile_cache_path,
-    assess_tile_quality,
+    assess_pil_image_quality,
     load_output_cache,
     probe_source_tile,
+    run_cpu,
     save_output_cache,
     transparent_pct,
 )
@@ -46,6 +47,48 @@ logger = logging.getLogger(__name__)
 _GCJ_RESAMPLE = Image.BILINEAR
 
 
+def _compose_and_warp_gcj(
+    tiles,
+    x_min: int,
+    x_max: int,
+    y_min: int,
+    y_max: int,
+    px_lt: Tuple[float, float],
+    px_rt: Tuple[float, float],
+    px_lb: Tuple[float, float],
+    px_rb: Tuple[float, float],
+    tile_size: int,
+) -> Tuple[bytes, bool, str]:
+    """同步合成、QUAD 重采样、不透明转 RGB 编码与内存质量评估（跑在 CPU 线程池）。"""
+    source_bytes_total = sum(len(t) for t in tiles)
+    source_pixels = len(tiles) * tile_size * tile_size
+    composite = _merge_tiles(tiles, x_min, x_max, y_min, y_max, tile_size)
+
+    def _to_composite(px: float, py: float) -> Tuple[float, float]:
+        return (px - x_min * tile_size, py - y_min * tile_size)
+
+    quad = (
+        _to_composite(*px_lt),  # NW
+        _to_composite(*px_lb),  # SW
+        _to_composite(*px_rb),  # SE
+        _to_composite(*px_rt),  # NE
+    )
+    src_trans = transparent_pct(composite)
+    warped = _quad_warp(composite, quad, _GCJ_RESAMPLE, tile_size)
+    is_opaque = (
+        src_trans == 0.0 and warped.getchannel("A").getextrema()[0] == 255
+    )
+    out_bytes = image_to_bytes(warped, opaque=is_opaque)
+    ok, why = assess_pil_image_quality(
+        warped,
+        len(out_bytes),
+        source_bytes_total=source_bytes_total,
+        source_pixels=source_pixels,
+        source_transparent_pct=src_trans,
+    )
+    return out_bytes, ok, why
+
+
 async def _build_rectified_tile(
     source_corners,
     z: int,
@@ -55,23 +98,11 @@ async def _build_rectified_tile(
     client: Optional[httpx.AsyncClient],
     force_refresh: bool = False,
     tile_size: int = TILE_SIZE,
-) -> Tuple[bytes, int, int, float]:
+) -> Tuple[bytes, bool, str]:
     """由源坐标系下的精确四角构造纠偏瓦片（QUAD 重采样，几何无缝）。
 
-    旧实现只取两角点（LT/RB）+ ``int()`` 截断定位 256 窗口拷贝，带来
-    达 1px 的量化台阶与约 −0.5px 系统偏移；现对四角逐点算全局像素
-    （float），网格覆盖范围由其极值确定，重采样用共用 ``_quad_warp``。
-    共享边端点由同一地理角点算出，相邻瓦片 bit 级一致。
-
-    Args:
-        source_corners: ((lt_lon, lt_lat), (rt_lon, rt_lat),
-            (lb_lon, lb_lat), (rb_lon, rb_lat)) 源坐标系四角经纬度
-        force_refresh: 跳过源瓦片缓存强制重取（输出被判废时用）
-        tile_size: 源瓦片边长（256 或 512）；输出与之同尺寸
-
     Returns:
-        (输出瓦片字节, 源网格瓦片字节总数, 源网格像素总数, 源网格透明像素占比)
-        ——后三者供调用方做有效性校验（体积比对 + 「不透明输入不该产出透明输出」）。
+        (输出瓦片字节, 质量是否合格, 质量判定说明)
     """
     (lt_lon, lt_lat), (rt_lon, rt_lat), (lb_lon, lb_lat), (rb_lon, rb_lat) = source_corners
     px_lt = lonlat_to_global_px(lt_lon, lt_lat, z, tile_size)
@@ -99,25 +130,19 @@ async def _build_rectified_tile(
         force_refresh,
         tile_size=tile_size,
     )
-    source_bytes_total = sum(len(t) for t in tiles)
-    source_pixels = len(tiles) * tile_size * tile_size
-    composite = _merge_tiles(tiles, x_min, x_max, y_min, y_max, tile_size)
-
-    def _to_composite(px: float, py: float) -> Tuple[float, float]:
-        return (px - x_min * tile_size, py - y_min * tile_size)
-
-    quad = (
-        _to_composite(*px_lt),  # NW
-        _to_composite(*px_lb),  # SW
-        _to_composite(*px_rb),  # SE
-        _to_composite(*px_rt),  # NE
+    return await run_cpu(
+        _compose_and_warp_gcj,
+        tiles,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        px_lt,
+        px_rt,
+        px_lb,
+        px_rb,
+        tile_size,
     )
-    # 输出的透明率应当与合成图一致（warp 只从合成图内部取样）。把这个数交给
-    # assess_tile_quality 做「多出来的透明」判据，能抓住"某片被空白顶替"却
-    # 没过 10% 阈值的情况（线上 12.9% 与 3.5% 两种条带都是这样漏的）。
-    src_trans = transparent_pct(composite)
-    warped = _quad_warp(composite, quad, _GCJ_RESAMPLE, tile_size)
-    return image_to_bytes(warped), source_bytes_total, source_pixels, src_trans
 
 
 async def _build_with_quality(
@@ -132,35 +157,20 @@ async def _build_with_quality(
     y: int,
     tile_size: int = TILE_SIZE,
 ) -> Tuple[bytes, bool]:
-    """构建纠偏瓦片并做有效性校验，不合格则强制重取一次。
-
-    不合格的典型成因是源网格里有瓦片没取到（拼出来大块透明）。这种结果一旦
-    落盘/上行就会变成各层缓存 7 天的白斑，所以宁可在这里多花一次上游请求。
-    重取仍不合格时只记 error，把数据交给调用方——出口 `_tile_response` 会给它
-    打 `no-store` + `X-Tile-Blank: 1`，不落盘、不进缓存。
-    """
-    tile_bytes, src_total, src_px, src_trans = await _build_rectified_tile(
+    """构建纠偏瓦片并做有效性校验，不合格则强制重取一次。"""
+    tile_bytes, ok, why = await _build_rectified_tile(
         corners, z, template, cache_dir, category, client, tile_size=tile_size
-    )
-    ok, why = assess_tile_quality(
-        tile_bytes, source_bytes_total=src_total, source_pixels=src_px,
-        source_transparent_pct=src_trans,
     )
     if ok:
         return tile_bytes, True
 
     logger.warning("%s 输出不合格(%s)，强制重取：z=%d x=%d y=%d", label, why, z, x, y)
-    tile_bytes, src_total, src_px, src_trans = await _build_rectified_tile(
+    tile_bytes, ok, why = await _build_rectified_tile(
         corners, z, template, cache_dir, category, client,
         force_refresh=True, tile_size=tile_size,
     )
-    ok, why = assess_tile_quality(
-        tile_bytes, source_bytes_total=src_total, source_pixels=src_px,
-        source_transparent_pct=src_trans,
-    )
     if not ok:
         logger.error("%s 重取后仍不合格(%s)：z=%d x=%d y=%d", label, why, z, x, y)
-    # 把结论一起交出去：调用方据此决定「不落盘」，出口据此打 no-store
     return tile_bytes, ok
 
 
@@ -182,24 +192,19 @@ async def get_gcj2wgs_tile(
     """
     output_path = _tile_cache_path(cache_dir, template, "gcj2wgs2", z, x, y)
 
-    # 缓存命中：直接返回字节（空白产物由 load_output_cache 判定为无效并清理）
-    cached = load_output_cache(output_path)
-    if cached is not None:
-        return cached, True
+    if output_path.exists():
+        cached = await run_cpu(load_output_cache, output_path)
+        if cached is not None:
+            return cached, True
 
-    # 探测源片尺寸：高德 `scl=2` 高清模板返回 512×512，与 256 瓦片同一
-    # z/x/y 网格，只是像素密度翻倍。整条纠偏链路按实际尺寸走，输出同尺寸。
-    # 这次取片会落盘，后续网格直接命中缓存，不会重复打上游。
     probe_bytes, tile_size = await probe_source_tile(
         x, y, z, template, cache_dir, "source-gcj", client=client
     )
 
-    # 低缩放级别：偏差可忽略，直接返回源瓦片（源片已过第一层校验）
     if z <= 9:
-        save_output_cache(output_path, probe_bytes)
+        await run_cpu(save_output_cache, output_path, probe_bytes, validated=True)
         return probe_bytes, True
 
-    # 高缩放级别：执行像素级纠偏（四角逐点转换，勿取极值压扁）
     wgs_bbox = xyz_to_bbox(x, y, z)
     gcj_corners = wgsbbox_to_gcj_corners(wgs_bbox)
     tile_bytes, ok = await _build_with_quality(
@@ -207,7 +212,7 @@ async def get_gcj2wgs_tile(
         x, y, tile_size,
     )
     if ok:
-        save_output_cache(output_path, tile_bytes)
+        await run_cpu(save_output_cache, output_path, tile_bytes, validated=True)
     return tile_bytes, ok
 
 
@@ -229,22 +234,19 @@ async def get_wgs2gcj_tile(
     """
     output_path = _tile_cache_path(cache_dir, template, "wgs2gcj2", z, x, y)
 
-    # 缓存命中：直接返回字节（空白产物由 load_output_cache 判定为无效并清理）
-    cached = load_output_cache(output_path)
-    if cached is not None:
-        return cached, True
+    if output_path.exists():
+        cached = await run_cpu(load_output_cache, output_path)
+        if cached is not None:
+            return cached, True
 
-    # 探测源片尺寸（256/512），输出与源同尺寸；见 get_gcj2wgs_tile 说明
     probe_bytes, tile_size = await probe_source_tile(
         x, y, z, template, cache_dir, "source-wgs", client=client
     )
 
-    # 低缩放级别：偏差可忽略，直接返回源瓦片（源片已过第一层校验）
     if z <= 9:
-        save_output_cache(output_path, probe_bytes)
+        await run_cpu(save_output_cache, output_path, probe_bytes, validated=True)
         return probe_bytes, True
 
-    # 高缩放级别：执行像素级纠偏（四角逐点转换，勿取极值压扁）
     gcj_bbox = xyz_to_bbox(x, y, z)
     wgs_corners = gcjbbox_to_wgs_corners(gcj_bbox)
     tile_bytes, ok = await _build_with_quality(
@@ -252,5 +254,5 @@ async def get_wgs2gcj_tile(
         x, y, tile_size,
     )
     if ok:
-        save_output_cache(output_path, tile_bytes)
+        await run_cpu(save_output_cache, output_path, tile_bytes, validated=True)
     return tile_bytes, ok

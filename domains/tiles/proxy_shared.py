@@ -245,6 +245,7 @@ def build_http_client() -> httpx.AsyncClient:
         limits=httpx.Limits(
             max_connections=PROXY_MAX_CONNECTIONS,
             max_keepalive_connections=PROXY_MAX_KEEPALIVE_CONNECTIONS,
+            keepalive_expiry=30.0,
         ),
         verify=PROXY_VERIFY_SSL,
     )

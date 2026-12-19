@@ -14,6 +14,9 @@ Environment=PROXY_RATE_LIMIT_MODE=image-203
 # 管理密码不在这里配：它存在 data/admin.db（PBKDF2 哈希），首次启动用
 # TILE_PROXY_ADMIN_PASSWORD 初始化（缺省 ttby8812），之后在控制台页面里改。
 
+Environment=GCJRE_MAX_CONCURRENCY=16
+Environment=PROXY_MAX_KEEPALIVE_CONNECTIONS=40
+Environment=PROXY_HTTP_CONNECT_TIMEOUT_SECONDS=2
 Environment=GCJRE_CACHE=/var/cache/tile-proxy
 Environment=GCJRE_CACHE_MAX_MB=512
 Environment=GCJRE_CACHE_MAX_AGE_DAYS=3

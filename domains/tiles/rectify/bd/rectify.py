@@ -31,9 +31,10 @@ from domains.tiles.rectify.common.grid import (
     _fetch_tile_grid,
     _merge_tiles,
     _tile_cache_path,
-    assess_tile_quality,
+    assess_pil_image_quality,
     load_output_cache,
     probe_source_tile,
+    run_cpu,
     save_output_cache,
     transparent_pct,
 )
@@ -123,6 +124,39 @@ def _merge_bd_tiles(
 _BD_RESAMPLE = Image.BICUBIC
 
 
+def _compose_and_warp_bd(
+    tiles: List[bytes],
+    tx_min: int,
+    tx_max: int,
+    ty_min: int,
+    ty_max: int,
+    quad,
+    *,
+    is_bd_source: bool,
+    tile_size: int = TILE_SIZE,
+) -> Tuple[bytes, bool, str]:
+    """同步拼接、QUAD 重采样、不透明转 RGB 编码与内存质量评估（跑在 CPU 线程池）。"""
+    composite = (
+        _merge_bd_tiles(tiles, tx_min, tx_max, ty_min, ty_max)
+        if is_bd_source
+        else _merge_tiles(tiles, tx_min, tx_max, ty_min, ty_max, tile_size)
+    )
+    src_trans = transparent_pct(composite)
+    warped = _quad_warp(composite, quad, _BD_RESAMPLE, tile_size)
+    is_opaque = (
+        src_trans == 0.0 and warped.getchannel("A").getextrema()[0] == 255
+    )
+    data = image_to_bytes(warped, opaque=is_opaque)
+    ok, why = assess_pil_image_quality(
+        warped,
+        len(data),
+        source_bytes_total=sum(len(t) for t in tiles),
+        source_pixels=composite.width * composite.height,
+        source_transparent_pct=src_trans,
+    )
+    return data, ok, why
+
+
 async def get_bd2wgs_tile(
     x: int,
     y: int,
@@ -148,9 +182,10 @@ async def get_bd2wgs_tile(
     """
     output_path = _tile_cache_path(cache_dir, template, "bd2wgs2", z, x, y)
     # 空白产物由 load_output_cache 判定为无效并清理，避免继续喂白图
-    cached = load_output_cache(output_path)
-    if cached is not None:
-        return cached, True
+    if output_path.exists():
+        cached = await run_cpu(load_output_cache, output_path)
+        if cached is not None:
+            return cached, True
 
     # 1. 输出瓦片四角（WGS84）→ BD09 → 百度全局像素（Y 轴向上）。
     #    必须保留四角逐点坐标做 QUAD 变换：四角取极值压成轴对齐 box 会
@@ -193,18 +228,17 @@ async def get_bd2wgs_tile(
     # 有效性校验 + 一次强制重取：不合格（大块透明 / 输出体积远小于源）说明源网格缺片，
     # 直接落盘就会变成缓存 7 天的白斑。重取绕过源瓦片缓存。
     data = b""
+    ok = False
     for attempt in (0, 1):
         tiles = await _fetch_tile_grid(
             tx_min, tx_max, ty_min, ty_max, z_bd, template, cache_dir, "source-bd",
             client, force_refresh=bool(attempt),
         )
-        composite = _merge_bd_tiles(tiles, tx_min, tx_max, ty_min, ty_max)
-        data = image_to_bytes(_quad_warp(composite, quad, _BD_RESAMPLE))
-        ok, why = assess_tile_quality(
-            data,
-            source_bytes_total=sum(len(t) for t in tiles),
-            source_pixels=len(tiles) * TILE_SIZE * TILE_SIZE,
-            source_transparent_pct=transparent_pct(composite),
+        data, ok, why = await run_cpu(
+            _compose_and_warp_bd,
+            tiles, tx_min, tx_max, ty_min, ty_max, quad,
+            is_bd_source=True,
+            tile_size=TILE_SIZE,
         )
         if ok:
             break
@@ -212,7 +246,7 @@ async def get_bd2wgs_tile(
             "bd2wgs 输出不合格(%s)%s：z=%d x=%d y=%d", why,
             "，强制重取" if attempt == 0 else "，重取后仍不合格", z, x, y)
     if ok:
-        save_output_cache(output_path, data)
+        await run_cpu(save_output_cache, output_path, data, validated=True)
     return data, ok
 
 
@@ -242,9 +276,10 @@ async def get_wgs2bd_tile(
     """
     output_path = _tile_cache_path(cache_dir, template, "wgs2bd2", z, x, y)
     # 空白产物由 load_output_cache 判定为无效并清理，避免继续喂白图
-    cached = load_output_cache(output_path)
-    if cached is not None:
-        return cached, True
+    if output_path.exists():
+        cached = await run_cpu(load_output_cache, output_path)
+        if cached is not None:
+            return cached, True
 
     # 1. 输出百度瓦片四角（BD09）→ WGS84（逐点保留，勿取极值压扁；
     #    同 bd2wgs，实测角点偏差达 0.71 源像素，是接缝台阶的根因）。
@@ -313,18 +348,17 @@ async def get_wgs2bd_tile(
     )
 
     data = b""
+    ok = False
     for attempt in (0, 1):
         tiles = await _fetch_tile_grid(
             tx_min, tx_max, ty_min, ty_max, z_src, template, cache_dir, "source-wgs",
             client, force_refresh=bool(attempt), tile_size=tile_size,
         )
-        composite = _merge_tiles(tiles, tx_min, tx_max, ty_min, ty_max, tile_size)
-        data = image_to_bytes(_quad_warp(composite, quad, _BD_RESAMPLE, tile_size))
-        ok, why = assess_tile_quality(
-            data,
-            source_bytes_total=sum(len(t) for t in tiles),
-            source_pixels=len(tiles) * tile_size * tile_size,
-            source_transparent_pct=transparent_pct(composite),
+        data, ok, why = await run_cpu(
+            _compose_and_warp_bd,
+            tiles, tx_min, tx_max, ty_min, ty_max, quad,
+            is_bd_source=False,
+            tile_size=tile_size,
         )
         if ok:
             break
@@ -332,5 +366,5 @@ async def get_wgs2bd_tile(
             "wgs2bd 输出不合格(%s)%s：z=%d x=%d y=%d", why,
             "，强制重取" if attempt == 0 else "，重取后仍不合格", z, x, y)
     if ok:
-        save_output_cache(output_path, data)
+        await run_cpu(save_output_cache, output_path, data, validated=True)
     return data, ok

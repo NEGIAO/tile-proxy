@@ -8,11 +8,13 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import functools
 import logging
 import time
 from io import BytesIO
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 from PIL import Image
@@ -47,6 +49,17 @@ def _get_fetch_semaphore() -> asyncio.Semaphore:
     if _GLOBAL_FETCH_SEMAPHORE is None:
         _GLOBAL_FETCH_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENCY)
     return _GLOBAL_FETCH_SEMAPHORE
+
+
+# 有界 CPU/同步磁盘线程池：避免 Pillow 解码/重采样/PNG 编码阻塞 uvicorn
+# --workers 1 的唯一 asyncio 事件循环，同时严控低内存容器/VPS 峰值占用。
+_CPU_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tile-cpu")
+
+
+async def run_cpu(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """在有界线程池中执行同步 CPU/磁盘操作，避免阻塞事件循环。"""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_CPU_EXECUTOR, functools.partial(fn, *args, **kwargs))
 
 # --- SSRF/资源耗尽护栏（P1-4 S2；方案 Docs/TODO/proxy-ssrf-hardening-plan.md）---
 # 单瓦片字节上限：上游返回超大图时直接判废，避免进入解码
@@ -143,6 +156,40 @@ def transparent_pct(image: "Image.Image") -> float:
     return 100.0 * sum(alpha.histogram()[:255]) / total
 
 
+def assess_pil_image_quality(
+    image: "Image.Image",
+    out_bytes_len: int,
+    *,
+    source_bytes_total: int = 0,
+    source_pixels: int = 0,
+    source_transparent_pct: float = -1.0,
+) -> Tuple[bool, str]:
+    """直接基于已在内存的 PIL Image 评估纠偏输出质量，避免重复 PNG 解码。"""
+    if out_bytes_len <= 0:
+        return False, "empty"
+
+    w, h = image.size
+    rgba = image if image.mode == "RGBA" else image.convert("RGBA")
+    total_px = max(1, w * h)
+    alpha = rgba.getchannel("A")
+    lo, _hi = alpha.getextrema()
+    if lo == 0:
+        pct = transparent_pct(rgba)
+        if source_transparent_pct >= 0 and pct > source_transparent_pct + _MAX_EXTRA_TRANSPARENT_PCT:
+            return False, "输出透明 %.1f%% 比源 %.2f%% 多（缺片/漏边）" % (pct, source_transparent_pct)
+        if pct > _MAX_TRANSPARENT_PERCENT:
+            return False, "transparent %.1f%% > %d%%" % (pct, _MAX_TRANSPARENT_PERCENT)
+
+    if source_bytes_total > 0 and source_pixels > 0:
+        out_bpp = out_bytes_len / float(total_px)
+        src_bpp = source_bytes_total / float(source_pixels)
+        if src_bpp > 0 and out_bpp < src_bpp * _MIN_DETAIL_RATIO:
+            return False, "detail %.3f B/px < %.3f×源 %.3f" % (
+                out_bpp, _MIN_DETAIL_RATIO, src_bpp)
+
+    return True, "ok"
+
+
 def assess_tile_quality(
     data: bytes,
     *,
@@ -159,7 +206,7 @@ def assess_tile_quality(
     2. **体积与源瓦片比对**：纠偏是「裁剪+重采样」不是缩放，输出的字节/像素
        应与源同量级。输出远小于源说明内容被抹平了（纯色、纯透明）。
        需要 `source_bytes_total` 与 `source_pixels` 同时给出（后者为源网格
-       真实像素数，由调用方按 `片数 × TILE_SIZE²` 传入），缺一个就跳过该判据。
+       真实像素数，由调用方按 `片数 × 实际边长²` 传入），缺一个就跳过该判据。
     3. **解码失败**：连图都不是，直接判废。
 
     另有一条**不变量**（`source_transparent_pct >= 0` 时生效）：输出的透明率不能
@@ -176,35 +223,16 @@ def assess_tile_quality(
 
     try:
         with Image.open(BytesIO(data)) as im:
-            w, h = im.size
-            rgba = im.convert("RGBA")
+            im.load()
+            return assess_pil_image_quality(
+                im,
+                len(data),
+                source_bytes_total=source_bytes_total,
+                source_pixels=source_pixels,
+                source_transparent_pct=source_transparent_pct,
+            )
     except Exception as e:  # noqa: BLE001 - 解码失败一律判废
         return False, "decode: %r" % (e,)
-
-    total_px = max(1, w * h)
-    alpha = rgba.getchannel("A")
-    lo, _hi = alpha.getextrema()
-    if lo == 0:
-        # 口径必须与源侧一致（transparent_pct 数的是 alpha<255，这里也一样）：
-        # 只数 alpha==0 会漏掉 BILINEAR 在透明边缘混出来的半透明像素。
-        pct = transparent_pct(rgba)
-        if source_transparent_pct >= 0 and pct > source_transparent_pct + _MAX_EXTRA_TRANSPARENT_PCT:
-            return False, "输出透明 %.1f%% 比源 %.2f%% 多（缺片/漏边）" % (pct, source_transparent_pct)
-        if pct > _MAX_TRANSPARENT_PERCENT:
-            return False, "transparent %.1f%% > %d%%" % (pct, _MAX_TRANSPARENT_PERCENT)
-
-    if source_bytes_total > 0 and source_pixels > 0:
-        # 两侧都归一成「字节/像素」再比：输出用自身像素数，源用源网格真实像素数。
-        # 若图省事拿源字节直接除以输出像素，2×2 网格会把源的 B/px 放大 4 倍，
-        # 阈值随之抬高 4 倍——海面/沙漠/纯色街区这类正常但极好压的瓦片会被
-        # 误判成"丢细节"，陷入每次请求强制重取 + 永不缓存的死循环。
-        out_bpp = len(data) / float(total_px)
-        src_bpp = source_bytes_total / float(source_pixels)
-        if src_bpp > 0 and out_bpp < src_bpp * _MIN_DETAIL_RATIO:
-            return False, "detail %.3f B/px < %.3f×源 %.3f" % (
-                out_bpp, _MIN_DETAIL_RATIO, src_bpp)
-
-    return True, "ok"
 
 
 def load_output_cache(output_path: Path) -> Optional[bytes]:
@@ -230,12 +258,13 @@ def load_output_cache(output_path: Path) -> Optional[bytes]:
     return None
 
 
-def save_output_cache(output_path: Path, data: bytes) -> None:
+def save_output_cache(output_path: Path, data: bytes, *, validated: bool = False) -> None:
     """写纠偏输出缓存；不合格产物不落盘（否则会变成 7 天白斑）。"""
-    ok, why = assess_tile_quality(data)
-    if not ok:
-        logger.warning("纠偏输出不合格(%s)，跳过落盘（下次请求重算）：%s", why, output_path)
-        return
+    if not validated:
+        ok, why = assess_tile_quality(data)
+        if not ok:
+            logger.warning("纠偏输出不合格(%s)，跳过落盘（下次请求重算）：%s", why, output_path)
+            return
     _save_tile_bytes(output_path, data)
 
 
@@ -273,36 +302,29 @@ def _validate_source_tile(
         raise SourceTileError("空响应：%s" % url)
     if len(data) < _SOURCE_MIN_BYTES:
         raise SourceTileError("响应过小（%d 字节）：%s" % (len(data), url))
+    # 单次打开完成解码验证、尺寸校验、一致性检查与全透明检查（避免重复解码）
     try:
         with Image.open(BytesIO(data)) as im:
+            im.load()
             w, h = im.size
-            im.verify()
-    except Exception as e:  # noqa: BLE001 - 任何解码失败都判不合格
-        raise SourceTileError("无法解码（%r）：%s" % (e, url))
-    # 高德 `scl=2` 等高清模板返回 512×512，覆盖的地理范围与 256 瓦片相同，
-    # TileSize 只影响像素密度；两种尺寸都要能纠偏。非正方形/非支持尺寸一律拒绝。
-    if w != h or w not in SUPPORTED_TILE_SIZES:
-        raise SourceTileError(
-            "尺寸异常 %dx%d（仅支持 %s）：%s"
-            % (w, h, "/".join("%d" % s for s in SUPPORTED_TILE_SIZES), url)
-        )
-    if expected_size is not None and w != expected_size:
-        raise SourceTileError(
-            "尺寸不一致 %dx%d（本网格要求 %dx%d）：%s"
-            % (w, h, expected_size, expected_size, url)
-        )
-    # 全透明判据直接看 alpha——不能用 is_blank_tile_bytes 的 2KB 体积预筛：
-    # 带元数据的空白 PNG 会超过 2KB 而漏检。
-    try:
-        with Image.open(BytesIO(data)) as im:
+            if w != h or w not in SUPPORTED_TILE_SIZES:
+                raise SourceTileError(
+                    "尺寸异常 %dx%d（仅支持 %s）：%s"
+                    % (w, h, "/".join("%d" % s for s in SUPPORTED_TILE_SIZES), url)
+                )
+            if expected_size is not None and w != expected_size:
+                raise SourceTileError(
+                    "尺寸不一致 %dx%d（本网格要求 %dx%d）：%s"
+                    % (w, h, expected_size, expected_size, url)
+                )
             if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
                 if im.convert("RGBA").getchannel("A").getextrema() == (0, 0):
                     raise SourceTileError("全透明空白片：%s" % url)
+            return w
     except SourceTileError:
         raise
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - 任何解码失败都判不合格
         raise SourceTileError("无法解码（%r）：%s" % (e, url))
-    return w
 
 
 # 同一源片的并发请求只打一次上游（单飞）。瓦片是连续的：一屏几十张输出瓦片
@@ -333,6 +355,26 @@ def _read_cached_tile(tile_path: Path) -> Optional[bytes]:
     return None
 
 
+def _validate_and_cache_source(
+    tile_bytes: bytes, url: str, tile_path: Path, tile_size: Optional[int]
+) -> bytes:
+    """在线程池中同步执行：字节护栏 → 第一层源片校验 → 写磁盘缓存。"""
+    _reject_oversized_tile_bytes(tile_bytes, url)
+    _validate_source_tile(tile_bytes, url, tile_size)
+    try:
+        if _is_valid_image_bytes(tile_bytes):
+            _save_tile_bytes(tile_path, tile_bytes)
+        else:
+            png_bytes = image_to_bytes(bytes_to_image(tile_bytes))
+            _save_tile_bytes(tile_path, png_bytes)
+            return png_bytes
+    except (OSError, IOError) as e:
+        logger.warning("Failed to save tile to cache: %s", e)
+    except Exception as e:
+        logger.error("Unexpected error during tile validation: %s", e, exc_info=True)
+    return tile_bytes
+
+
 async def _get_tile_cached(
     x: int,
     y: int,
@@ -345,18 +387,20 @@ async def _get_tile_cached(
     force_refresh: bool = False,
     tile_size: Optional[int] = TILE_SIZE,
 ) -> bytes:
-    """取单个源瓦片：缓存 → 单飞 → 拉取 → **第一层校验** → 落盘。
+    """取单个源瓦片：缓存 → 单飞 → 信号量(仅包上游请求) → 线程池校验落盘。
 
     缓存命中直接返回文件字节，省掉解码/编码；`force_refresh=True` 时跳过缓存
-    （用于输出被判废后的强制重取）。同一源片的并发请求走同一把锁，只打一次上游。
+    （用于输出被判废后的强制重取）。同一源片的并发请求走同一把锁，只打一次上游；
+    全局回源信号量仅包裹真正的 `fetch_tile` 调用，避免等待单飞锁/缓存命中/重试
+    sleep/PIL 解码占死回源槽位。
 
     ``tile_size=None`` 用于首次探测（256/512 都接受）；其余场景必须传入网格
     约定的边长，保证同一张合成图里的源片尺寸一致。
     """
     tile_path = _tile_cache_path(cache_dir, template, category, z, x, y)
 
-    if not force_refresh:
-        cached = _read_cached_tile(tile_path)
+    if not force_refresh and tile_path.exists():
+        cached = await run_cpu(_read_cached_tile, tile_path)
         if cached is not None:
             return cached
 
@@ -369,30 +413,16 @@ async def _get_tile_cached(
 
     async with lock:
         # 二次检查：并发里的另一路可能刚刚把这张源片取回来并落盘
-        if not force_refresh:
-            cached = _read_cached_tile(tile_path)
+        if not force_refresh and tile_path.exists():
+            cached = await run_cpu(_read_cached_tile, tile_path)
             if cached is not None:
                 return cached
 
         url = build_tile_url(template, x, y, z)
-        tile_bytes = await fetch_tile(url, client=client)
-        # P1-4 S2：先判字节上限，再进入解码/落盘（拒绝路径不写缓存）
-        _reject_oversized_tile_bytes(tile_bytes, url)
-        # ★ 第一层判断：源片本身必须可用，坏片绝不进合成图、也绝不落盘
-        _validate_source_tile(tile_bytes, url, tile_size)
+        async with _get_fetch_semaphore():
+            tile_bytes = await fetch_tile(url, client=client)
 
-        try:
-            if _is_valid_image_bytes(tile_bytes):
-                _save_tile_bytes(tile_path, tile_bytes)
-            else:
-                png_bytes = image_to_bytes(bytes_to_image(tile_bytes))
-                _save_tile_bytes(tile_path, png_bytes)
-                return png_bytes
-        except (OSError, IOError) as e:
-            logger.warning("Failed to save tile to cache: %s", e)
-        except Exception as e:
-            logger.error("Unexpected error during tile validation: %s", e, exc_info=True)
-        return tile_bytes
+        return await run_cpu(_validate_and_cache_source, tile_bytes, url, tile_path, tile_size)
 
 
 async def probe_source_tile(
@@ -471,34 +501,32 @@ async def _fetch_tile_grid(
 
     ``tile_size`` 为 256 或 512；整张网格必须统一，像素数护栏按实际边长折算。
     """
-    semaphore = _get_fetch_semaphore()
-
     async def _run(x: int, y: int) -> bytes:
-        async with semaphore:
-            last_exc: Optional[Exception] = None
-            for attempt in range(_FETCH_ATTEMPTS):
-                try:
-                    # 第一层校验（_validate_source_tile）不合格会抛错；重试时
-                    # 绕过缓存重取——缓存里那份很可能就是刚被判废的坏片。
-                    return await _get_tile_cached(
-                        x, y, z, template, cache_dir, category,
-                        client=client,
-                        force_refresh=force_refresh or attempt > 0,
-                        tile_size=tile_size,
-                    )
-                except Exception as e:  # noqa: BLE001 - 重试用尽后统一抛出
-                    last_exc = e
-                    if attempt + 1 < _FETCH_ATTEMPTS:
-                        await asyncio.sleep(0.4 * (attempt + 1))
-            # 关键：绝不用空白图顶替。空白会被拼成"全透明瓦片"并被各层缓存 7 天，
-            # 用户看到的就是一块永久白斑（2026-10-29 线上复现）。宁可整块返回 5xx——
-            # nginx 只缓存 200、CF 不缓存 5xx、浏览器会重试，下一次请求自然重来。
-            logger.warning(
-                "Failed to fetch tile %s/z=%d/x=%d/y=%d after %d attempts: %s",
-                category, z, x, y, _FETCH_ATTEMPTS, repr(last_exc),
-            )
-            assert last_exc is not None
-            raise last_exc
+        last_exc: Optional[Exception] = None
+        for attempt in range(_FETCH_ATTEMPTS):
+            try:
+                # 第一层校验（_validate_source_tile）不合格会抛错；重试时
+                # 绕过缓存重取——缓存里那份很可能就是刚被判废的坏片。
+                # 全局回源信号量已在 _get_tile_cached 内部仅包裹 fetch_tile。
+                return await _get_tile_cached(
+                    x, y, z, template, cache_dir, category,
+                    client=client,
+                    force_refresh=force_refresh or attempt > 0,
+                    tile_size=tile_size,
+                )
+            except Exception as e:  # noqa: BLE001 - 重试用尽后统一抛出
+                last_exc = e
+                if attempt + 1 < _FETCH_ATTEMPTS:
+                    await asyncio.sleep(0.15 * (attempt + 1))
+        # 关键：绝不用空白图顶替。空白会被拼成"全透明瓦片"并被各层缓存 7 天，
+        # 用户看到的就是一块永久白斑（2026-10-29 线上复现）。宁可整块返回 5xx——
+        # nginx 只缓存 200、CF 不缓存 5xx、浏览器会重试，下一次请求自然重来。
+        logger.warning(
+            "Failed to fetch tile %s/z=%d/x=%d/y=%d after %d attempts: %s",
+            category, z, x, y, _FETCH_ATTEMPTS, repr(last_exc),
+        )
+        assert last_exc is not None
+        raise last_exc
 
     # 计算瓦片数量
     x_count = x_max - x_min + 1
