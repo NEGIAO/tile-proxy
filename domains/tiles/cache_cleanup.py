@@ -82,25 +82,32 @@ def _iter_cache_files(cache_dir: Path) -> List[Tuple[Path, int, float]]:
 
     使用 os.walk(followlinks=False)，避免跟随目录符号链接；
     文件本身若是符号链接，用 lstat 取元数据、仅普通文件收录。
-    `_is_under` 为纵深防御（walk 已不跟目录链接），大缓存树下会多一次 resolve。
+    根路径与子目录各 resolve 一次（防符号链接逃逸），避免对数万文件逐个 resolve。
     """
     results: List[Tuple[Path, int, float]] = []
     if not cache_dir.is_dir():
         return results
+    try:
+        root_resolved = cache_dir.resolve()
+    except OSError:
+        return results
 
+    is_regular = stat_mod.S_ISREG
     for dirpath, dirnames, filenames in os.walk(cache_dir, followlinks=False):
         # 不进入符号链接目录
-        dirnames[:] = [d for d in dirnames if not Path(dirpath, d).is_symlink()]
+        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
         base = Path(dirpath)
+        try:
+            base.resolve().relative_to(root_resolved)
+        except (ValueError, OSError):
+            continue
         for name in filenames:
             fp = base / name
             try:
                 st = fp.lstat()
             except OSError:
                 continue
-            if not _stat_is_regular(st.st_mode):
-                continue
-            if not _is_under(fp, cache_dir):
+            if not is_regular(st.st_mode):
                 continue
             results.append((fp, int(st.st_size), float(st.st_mtime)))
     return results
@@ -130,9 +137,16 @@ def _prune_empty_dirs(cache_dir: Path) -> int:
     pruned = 0
     if not cache_dir.is_dir():
         return pruned
+    try:
+        root_resolved = cache_dir.resolve()
+    except OSError:
+        return pruned
     for dirpath, dirnames, filenames in os.walk(cache_dir, topdown=False, followlinks=False):
         p = Path(dirpath)
-        if p.resolve() == cache_dir.resolve():
+        try:
+            if p.resolve() == root_resolved:
+                continue
+        except OSError:
             continue
         # 不删符号链接目录
         if p.is_symlink():

@@ -11,6 +11,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import functools
 import logging
+import threading
 import time
 from io import BytesIO
 from pathlib import Path
@@ -235,21 +236,76 @@ def assess_tile_quality(
         return False, "decode: %r" % (e,)
 
 
+_VERIFIED_OUTPUT_CACHE_MAX = 20000
+_VERIFIED_OUTPUT_CACHE: Dict[str, Tuple[int, int]] = {}
+_VERIFIED_OUTPUT_LOCK = threading.Lock()
+
+
+def _mark_output_verified(output_path: Path, mtime_ns: int, size: int) -> None:
+    """记录已通过质量校验的输出缓存文件指纹 (mtime_ns, size)。"""
+    key = str(output_path)
+    with _VERIFIED_OUTPUT_LOCK:
+        if len(_VERIFIED_OUTPUT_CACHE) >= _VERIFIED_OUTPUT_CACHE_MAX:
+            # 淘汰最早插入的 10%，避免单次 pop 抖动
+            drop = max(1, _VERIFIED_OUTPUT_CACHE_MAX // 10)
+            for old_key in list(_VERIFIED_OUTPUT_CACHE.keys())[:drop]:
+                _VERIFIED_OUTPUT_CACHE.pop(old_key, None)
+        _VERIFIED_OUTPUT_CACHE[key] = (mtime_ns, size)
+
+
+def _evict_output_verified(output_path: Path) -> None:
+    with _VERIFIED_OUTPUT_LOCK:
+        _VERIFIED_OUTPUT_CACHE.pop(str(output_path), None)
+
+
+def _is_output_verified(output_path: Path, mtime_ns: int, size: int) -> bool:
+    key = str(output_path)
+    with _VERIFIED_OUTPUT_LOCK:
+        return _VERIFIED_OUTPUT_CACHE.get(key) == (mtime_ns, size)
+
+
 def load_output_cache(output_path: Path) -> Optional[bytes]:
     """读纠偏输出缓存；不合格产物视为无效（删除并返回 None，让调用方重算）。
 
     历史 bug 把空白/大块透明的输出当成有效结果落了盘，这些文件要主动清掉，
     否则会一直被当作"已纠偏"直接喂给用户。判据与出口一致，见 assess_tile_quality。
+    对同一 (path, mtime_ns, size) 已通过校验的缓存命中直接跳过重复 PNG 解码。
     """
-    if not output_path.exists():
+    try:
+        st = output_path.stat()
+    except OSError:
         return None
+    if st.st_size <= 0:
+        _evict_output_verified(output_path)
+        try:
+            output_path.unlink()
+        except OSError:
+            pass
+        return None
+    mtime_ns = st.st_mtime_ns
+    size = st.st_size
+    if _is_output_verified(output_path, mtime_ns, size):
+        try:
+            cached = output_path.read_bytes()
+        except OSError:
+            return None
+        if len(cached) == size:
+            return cached
+        # 并发写入导致尺寸变化，回退到完整质量校验
     try:
         cached = output_path.read_bytes()
     except OSError:
         return None
     ok, why = assess_tile_quality(cached)
     if ok:
+        try:
+            st_after = output_path.stat()
+            if st_after.st_size == len(cached):
+                _mark_output_verified(output_path, st_after.st_mtime_ns, st_after.st_size)
+        except OSError:
+            pass
         return cached
+    _evict_output_verified(output_path)
     try:
         output_path.unlink()
         logger.warning("清理不合格的纠偏产物(%s)：%s", why, output_path)
@@ -266,6 +322,11 @@ def save_output_cache(output_path: Path, data: bytes, *, validated: bool = False
             logger.warning("纠偏输出不合格(%s)，跳过落盘（下次请求重算）：%s", why, output_path)
             return
     _save_tile_bytes(output_path, data)
+    try:
+        st = output_path.stat()
+        _mark_output_verified(output_path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        _evict_output_verified(output_path)
 
 
 # ==================== 第一层校验：源瓦片 ====================
